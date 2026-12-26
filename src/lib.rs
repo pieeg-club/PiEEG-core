@@ -1,7 +1,10 @@
 // Only used by the hardware acquisition loop; compiled for tests so the
-// CONFIG1 mapping stays covered off-Pi without tripping dead-code warnings.
+// CONFIG1 mapping and chip 2 sample latch stay covered off-Pi without tripping
+// dead-code warnings.
 #[cfg(any(feature = "hardware", test))]
 mod adc_config;
+#[cfg(any(feature = "hardware", test))]
+mod chip2_latch;
 mod bandpass;
 mod decode;
 mod hampel;
