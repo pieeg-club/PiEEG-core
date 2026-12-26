@@ -224,7 +224,7 @@ impl Reader {
             // In 16-ch mode, service chip 2 before chip 1 so a simultaneously
             // ready sample is latched before pairing.
             if ready.fd2 {
-                let ev = self.drdy2.as_ref().map(|d2| d2.get_event());
+                let ev = self.drdy2.as_mut().map(|d2| d2.get_event());
                 match ev {
                     Some(Ok(_)) => self.read_chip2(),
                     Some(Err(_)) => self.ch2_latch.invalidate(),
