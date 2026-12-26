@@ -51,9 +51,6 @@ const CMD_STOP: u8 = 0x0A;
 const CMD_RDATAC: u8 = 0x10;
 const CMD_SDATAC: u8 = 0x11;
 
-// Expected status header from ADC chip 2 (0xC0, 0x00, 0x08).
-const EXPECTED_STATUS: (u8, u8, u8) = (192, 0, 8);
-
 /// Immutable configuration captured from Python at construction time.
 #[derive(Clone)]
 struct Config {
@@ -81,7 +78,11 @@ struct Reader {
     /// the kernel event queue (rather than busy-polling the level) means a
     /// late thread never *misses* an edge — the kernel latches every one.
     drdy1: LineEventHandle,
-    drdy2: Option<LineHandle>,
+    /// DRDY for chip 2 in 16-ch mode, subscribed to falling-edge events so
+    /// chip 2 is read independently of chip 1's oscillator.
+    drdy2: Option<LineEventHandle>,
+    /// Held DRDY lines for 24-ch mode (shared clock uses DRDY1 as trigger).
+    _drdy2_hold: Option<LineHandle>,
     _drdy3: Option<LineHandle>,
     /// Chip-select for ADC chip 2 (GPIO19 on the PiEEG shield). `None` in
     /// 8-channel mode where the kernel drives CE0 for chip 1.
@@ -94,6 +95,7 @@ struct Reader {
     queue: Arc<SampleQueue>,
     bad_frames: Arc<[AtomicU64; 3]>,
     stop: Arc<AtomicBool>,
+    latched_ch2: Option<[f64; 8]>,
     seq: u64,
 }
 
@@ -112,26 +114,21 @@ impl Reader {
         }
     }
 
-    /// Wait for chip 2 DRDY to fall (HIGH→LOW = data ready), matching
-    /// `_wait_drdy2` in the Python driver.
-    #[inline]
-    fn wait_drdy2(&self) {
-        if let Some(d2) = &self.drdy2 {
-            // wait out previous low
-            while d2.get_value().unwrap_or(1) == 0 {
-                if self.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::hint::spin_loop();
-            }
-            // wait for HIGH→LOW
-            while d2.get_value().unwrap_or(0) == 1 {
-                if self.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::hint::spin_loop();
-            }
+    /// Read chip 2 on its own DRDY2 falling edge (16-ch mode) and latch the
+    /// decoded channels so chip 1 never blocks waiting for chip 2's oscillator.
+    fn read_chip2(&mut self) {
+        self.cs_set(0);
+        let mut raw2 = [0u8; BYTES_PER_READ];
+        let res = self.spi2.as_mut().unwrap().read(&mut raw2);
+        self.cs_set(1);
+        if res.is_err() {
+            return;
         }
+        if (raw2[0] & 0xF0) != 0xC0 {
+            self.bad_frames[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.latched_ch2 = Some(decode_channels(&raw2));
     }
 
     /// Read one sample (8, 16, or 24 channels) into `out`, returning the channel
@@ -148,20 +145,11 @@ impl Reader {
         out[..8].copy_from_slice(&decode_channels(&raw1));
 
         if self.num_channels == 16 {
-            self.wait_drdy2();
-            self.cs_set(0);
-            let mut raw2 = [0u8; BYTES_PER_READ];
-            let res = self.spi2.as_mut().unwrap().read(&mut raw2);
-            self.cs_set(1);
-            res.ok()?;
-
-            if (raw2[0] & 0xF0) != 0xC0 {
-                self.bad_frames[1].fetch_add(1, Ordering::Relaxed);
-            }
-            if (raw2[0], raw2[1], raw2[2]) != EXPECTED_STATUS {
+            if !ok1 {
                 return None;
             }
-            out[8..16].copy_from_slice(&decode_channels(&raw2));
+            let ch2 = self.latched_ch2?;
+            out[8..16].copy_from_slice(&ch2);
             Some(16)
         } else if self.num_channels == 24 {
             // On PiEEG-24 all 3 chips share chip 1's clock and start in
@@ -213,18 +201,29 @@ impl Reader {
         // Best-effort real-time tuning; logged on failure, never fatal.
         apply_realtime(self.rt_priority, self.cpu_affinity);
 
-        let drdy_fd = self.drdy1.as_raw_fd();
+        let drdy1_fd = self.drdy1.as_raw_fd();
+        let drdy2_fd = self.drdy2.as_ref().map(|d| d.as_raw_fd());
         // Reused across every sample so the read loop never allocates.
         let mut buf = [0.0f64; MAX_CH];
         while !self.stop.load(Ordering::Relaxed) {
-            match poll_readable(drdy_fd, STOP_POLL_TIMEOUT_MS) {
-                PollResult::Ready => {}
-                PollResult::Timeout => continue,
-                PollResult::Error => {
-                    // Transient poll error — back off briefly, re-check stop.
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
+            let ready = poll_readable_pair(drdy1_fd, drdy2_fd, STOP_POLL_TIMEOUT_MS);
+            if ready.timeout {
+                continue;
+            }
+            if ready.error || (!ready.fd1 && !ready.fd2) {
+                // Transient poll error — back off briefly, re-check stop.
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+
+            // In 16-ch mode, service chip 2 before chip 1 so a simultaneously
+            // ready sample is latched before pairing.
+            if ready.fd2 && self.drdy2.as_ref().map(|d2| d2.get_event().is_ok()) == Some(true) {
+                self.read_chip2();
+            }
+
+            if !ready.fd1 {
+                continue;
             }
 
             // Consume the queued edge record so the fd clears for the next one.
@@ -247,26 +246,56 @@ impl Reader {
     }
 }
 
-/// Result of polling the DRDY event fd.
-enum PollResult {
-    Ready,
-    Timeout,
-    Error,
+/// Result of polling DRDY1 (and optionally DRDY2 in 16-ch mode).
+struct PollPair {
+    fd1: bool,
+    fd2: bool,
+    timeout: bool,
+    error: bool,
 }
 
-/// Block until `fd` is readable or `timeout_ms` elapses.
-fn poll_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> PollResult {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: a single, valid pollfd is passed with a matching count of 1.
-    let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms) };
-    match rc {
-        n if n > 0 => PollResult::Ready,
-        0 => PollResult::Timeout,
-        _ => PollResult::Error,
+/// Block until `fd1` (or `fd2`, if present) is readable or `timeout_ms` elapses.
+fn poll_readable_pair(
+    fd1: std::os::unix::io::RawFd,
+    fd2: Option<std::os::unix::io::RawFd>,
+    timeout_ms: i32,
+) -> PollPair {
+    let mut pfds = [
+        libc::pollfd {
+            fd: fd1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: fd2.unwrap_or(-1),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if fd2.is_some() { 2 } else { 1 };
+    // SAFETY: `pfds` holds at least `nfds` valid pollfd entries.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+    if rc < 0 {
+        return PollPair {
+            fd1: false,
+            fd2: false,
+            timeout: false,
+            error: true,
+        };
+    }
+    if rc == 0 {
+        return PollPair {
+            fd1: false,
+            fd2: false,
+            timeout: true,
+            error: false,
+        };
+    }
+    PollPair {
+        fd1: (pfds[0].revents & libc::POLLIN) != 0,
+        fd2: fd2.is_some() && (pfds[1].revents & libc::POLLIN) != 0,
+        timeout: false,
+        error: false,
     }
 }
 
@@ -513,38 +542,60 @@ impl PyNativeAcquisition {
             .map_err(|e| PyRuntimeError::new_err(format!("open spidev0.0: {e}")))?;
 
         // Chip 2 (16/24-channel mode) and Chip 3 (24-channel mode).
-        let (mut spi2, drdy2, drdy3, cs, cs2) = if cfg.num_channels == 16 || cfg.num_channels == 24 {
-            let spi2 = open_spi("/dev/spidev0.1", cfg.spi_speed_hz)
-                .map_err(|e| PyRuntimeError::new_err(format!("open spidev0.1: {e}")))?;
-            let drdy2 = chip
-                .get_line(cfg.drdy2_pin)
-                .and_then(|l| l.request(LineRequestFlags::INPUT, 0, "pieeg_drdy2"))
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!("DRDY2 line {}: {e}", cfg.drdy2_pin))
-                })?;
-            let cs = chip
-                .get_line(cfg.cs_pin)
-                .and_then(|l| l.request(LineRequestFlags::OUTPUT, 1, "pieeg_cs"))
-                .map_err(|e| PyRuntimeError::new_err(format!("CS line {}: {e}", cfg.cs_pin)))?;
-            let (drdy3, cs2) = if cfg.num_channels == 24 {
-                let d3 = chip
-                    .get_line(cfg.drdy3_pin)
-                    .and_then(|l| l.request(LineRequestFlags::INPUT, 0, "pieeg_drdy3"))
-                    .map_err(|e| {
-                        PyRuntimeError::new_err(format!("DRDY3 line {}: {e}", cfg.drdy3_pin))
-                    })?;
-                let c2 = chip
-                    .get_line(cfg.cs2_pin)
-                    .and_then(|l| l.request(LineRequestFlags::OUTPUT, 1, "pieeg_cs2"))
-                    .map_err(|e| PyRuntimeError::new_err(format!("CS2 line {}: {e}", cfg.cs2_pin)))?;
-                (Some(d3), Some(c2))
+        let (mut spi2, drdy2, drdy2_hold, drdy3, cs, cs2) =
+            if cfg.num_channels == 16 || cfg.num_channels == 24 {
+                let spi2 = open_spi("/dev/spidev0.1", cfg.spi_speed_hz)
+                    .map_err(|e| PyRuntimeError::new_err(format!("open spidev0.1: {e}")))?;
+                let (drdy2, drdy2_hold) = if cfg.num_channels == 16 {
+                    // Subscribe to falling-edge events on DRDY2 so chip 2 is
+                    // read immediately without stalling chip 1.
+                    let d2 = chip
+                        .get_line(cfg.drdy2_pin)
+                        .and_then(|l| {
+                            l.events(
+                                LineRequestFlags::INPUT,
+                                EventRequestFlags::FALLING_EDGE,
+                                "pieeg_drdy2",
+                            )
+                        })
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("DRDY2 line {}: {e}", cfg.drdy2_pin))
+                        })?;
+                    (Some(d2), None)
+                } else {
+                    let d2 = chip
+                        .get_line(cfg.drdy2_pin)
+                        .and_then(|l| l.request(LineRequestFlags::INPUT, 0, "pieeg_drdy2"))
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("DRDY2 line {}: {e}", cfg.drdy2_pin))
+                        })?;
+                    (None, Some(d2))
+                };
+                let cs = chip
+                    .get_line(cfg.cs_pin)
+                    .and_then(|l| l.request(LineRequestFlags::OUTPUT, 1, "pieeg_cs"))
+                    .map_err(|e| PyRuntimeError::new_err(format!("CS line {}: {e}", cfg.cs_pin)))?;
+                let (drdy3, cs2) = if cfg.num_channels == 24 {
+                    let d3 = chip
+                        .get_line(cfg.drdy3_pin)
+                        .and_then(|l| l.request(LineRequestFlags::INPUT, 0, "pieeg_drdy3"))
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("DRDY3 line {}: {e}", cfg.drdy3_pin))
+                        })?;
+                    let c2 = chip
+                        .get_line(cfg.cs2_pin)
+                        .and_then(|l| l.request(LineRequestFlags::OUTPUT, 1, "pieeg_cs2"))
+                        .map_err(|e| {
+                            PyRuntimeError::new_err(format!("CS2 line {}: {e}", cfg.cs2_pin))
+                        })?;
+                    (Some(d3), Some(c2))
+                } else {
+                    (None, None)
+                };
+                (Some(spi2), drdy2, drdy2_hold, drdy3, Some(cs), cs2)
             } else {
-                (None, None)
+                (None, None, None, None, None, None)
             };
-            (Some(spi2), Some(drdy2), drdy3, Some(cs), cs2)
-        } else {
-            (None, None, None, None, None)
-        };
 
         // Configure ADC(s).
         if cfg.num_channels == 24 {
@@ -591,6 +642,7 @@ impl PyNativeAcquisition {
             spi2,
             drdy1,
             drdy2,
+            _drdy2_hold: drdy2_hold,
             _drdy3: drdy3,
             cs,
             cs2,
@@ -600,6 +652,7 @@ impl PyNativeAcquisition {
             queue: Arc::clone(&self.queue),
             bad_frames: Arc::clone(&self.bad_frames),
             stop: Arc::clone(&self.stop),
+            latched_ch2: None,
             seq: 0,
         };
 
