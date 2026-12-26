@@ -12,15 +12,15 @@
 //! rate parameterised so power users can select 250 – 4000 SPS.
 //!
 //! Testing note: the SPI/GPIO paths can only be exercised on a Raspberry Pi
-//! with a PiEEG shield. The non-hardware logic (queue, decode, CONFIG1 mapping)
-//! is unit-tested off-device.
+//! with a PiEEG shield. The non-hardware logic (queue, decode, CONFIG1 mapping,
+//! chip 2 latch freshness) is unit-tested off-device.
 
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpio_cdev::{Chip, EventRequestFlags, LineEventHandle, LineHandle, LineRequestFlags};
 use pyo3::exceptions::PyRuntimeError;
@@ -28,6 +28,7 @@ use pyo3::prelude::*;
 use spidev::{SpiModeFlags, Spidev, SpidevOptions};
 
 use crate::adc_config::sample_rate_to_config1;
+use crate::chip2_latch::Chip2Latch;
 use crate::decode::decode_channels;
 use crate::spsc::{Frame, SampleQueue, MAX_CH};
 
@@ -95,7 +96,7 @@ struct Reader {
     queue: Arc<SampleQueue>,
     bad_frames: Arc<[AtomicU64; 3]>,
     stop: Arc<AtomicBool>,
-    latched_ch2: Option<[f64; 8]>,
+    ch2_latch: Chip2Latch,
     seq: u64,
 }
 
@@ -116,19 +117,23 @@ impl Reader {
 
     /// Read chip 2 on its own DRDY2 falling edge (16-ch mode) and latch the
     /// decoded channels so chip 1 never blocks waiting for chip 2's oscillator.
+    /// Clears the latch on SPI or status-header failure so stale channels are
+    /// never paired with subsequent chip 1 conversions.
     fn read_chip2(&mut self) {
         self.cs_set(0);
         let mut raw2 = [0u8; BYTES_PER_READ];
         let res = self.spi2.as_mut().unwrap().read(&mut raw2);
         self.cs_set(1);
         if res.is_err() {
+            self.ch2_latch.invalidate();
             return;
         }
         if (raw2[0] & 0xF0) != 0xC0 {
             self.bad_frames[1].fetch_add(1, Ordering::Relaxed);
+            self.ch2_latch.invalidate();
             return;
         }
-        self.latched_ch2 = Some(decode_channels(&raw2));
+        self.ch2_latch.store(decode_channels(&raw2), Instant::now());
     }
 
     /// Read one sample (8, 16, or 24 channels) into `out`, returning the channel
@@ -148,7 +153,7 @@ impl Reader {
             if !ok1 {
                 return None;
             }
-            let ch2 = self.latched_ch2?;
+            let ch2 = self.ch2_latch.take_for_pairing(Instant::now())?;
             out[8..16].copy_from_slice(&ch2);
             Some(16)
         } else if self.num_channels == 24 {
@@ -218,8 +223,13 @@ impl Reader {
 
             // In 16-ch mode, service chip 2 before chip 1 so a simultaneously
             // ready sample is latched before pairing.
-            if ready.fd2 && self.drdy2.as_ref().map(|d2| d2.get_event().is_ok()) == Some(true) {
-                self.read_chip2();
+            if ready.fd2 {
+                let ev = self.drdy2.as_ref().map(|d2| d2.get_event());
+                match ev {
+                    Some(Ok(_)) => self.read_chip2(),
+                    Some(Err(_)) => self.ch2_latch.invalidate(),
+                    None => {}
+                }
             }
 
             if !ready.fd1 {
@@ -652,7 +662,7 @@ impl PyNativeAcquisition {
             queue: Arc::clone(&self.queue),
             bad_frames: Arc::clone(&self.bad_frames),
             stop: Arc::clone(&self.stop),
-            latched_ch2: None,
+            ch2_latch: Chip2Latch::new(cfg.sample_rate),
             seq: 0,
         };
 
